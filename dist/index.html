@@ -1007,11 +1007,28 @@ function runParser(reportType, text, master) {
 }
 
 /* ───────────────────────── UI ───────────────────────── */
+// Names the recipes use that Master spells differently. Sales under the left name are
+// credited to the Master product on the right, so both spellings read as the same bottle.
+const NAME_ALIASES = {
+  "Zazzo's Tequila": "Zazzos Tequila",
+  "Sobieski Citron": "Sobieski Cytron",
+  "Tito's": "Titos Handmade Vodka 1L",
+  "Whistle Pig": "WhistlePig Rye",
+  "Whistle Pig Rye": "WhistlePig Rye",
+  "Whistle Pig Bourbon": "WhistlePig Piggyback",
+  "WhistlePig Bourbon": "WhistlePig Piggyback",
+};
 function combineSalesSession(session) {
   const combined = {};
   for (const entry of session) {
     if (entry.result.bottles) for (const [k, v] of Object.entries(entry.result.bottles)) combined[k] = (combined[k] || 0) + v;
     if (entry.result.kegs) for (const [k, v] of Object.entries(entry.result.kegs)) combined[k] = (combined[k] || 0) + v / poursPerKeg(k);
+  }
+  for (const [alias, canonical] of Object.entries(NAME_ALIASES)) {
+    if (alias in combined) {
+      combined[canonical] = Math.round(((combined[canonical] || 0) + combined[alias]) * 100) / 100;
+      delete combined[alias];
+    }
   }
   return combined;
 }
@@ -1300,7 +1317,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.19";
+const APP_VERSION = "v12.22";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));

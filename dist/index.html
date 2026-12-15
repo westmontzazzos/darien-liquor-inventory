@@ -1337,7 +1337,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.28";
+const APP_VERSION = "v12.29";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -2410,12 +2410,14 @@ function DepletionScreen({ master, stock, setStock, received, setReceived, lastW
           "🔒 ARCHIVED — READ ONLY")
       : h("div", { style: { padding: "6px 16px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", textAlign: "center", background: "#FFF3E0", color: "#8a5a00", margin: "-16px -16px 16px" } },
           "⚠ LIVE — STILL IN PROGRESS, NOT YET CLOSED"),
-    h("div", { className: "btnrow", style: { padding: "0 0 12px" } },
-      h("button", { className: "B B-outline", onClick: () => onNavigate("counthistory") }, "📚 Count History"),
-      h("button", { className: "B B-outline", onClick: exportDepletionPDF }, "🖨️ Print Report (PDF)"),
-      h("button", { className: "B B-outline", onClick: exportShowMathPDF }, "⬇️ Show Math (PDF)"),
-      !archived && h("input", { type: "file", accept: ".xlsx", ref: importRef, onChange: handleOrderGuideImport, style: { display: "none" } }),
-      !archived && h("button", { className: "B B-red", onClick: () => importRef.current && importRef.current.click() }, "📥 Upload Order Guide")
+    h("div", { className: "btnrow", style: { padding: "0 0 12px", flexWrap: "nowrap", gap: 8 } },
+      h("button", { className: "B B-outline", style: { flex: 1, minWidth: 0, padding: "0 6px" }, onClick: () => onNavigate("counthistory") }, "📚 Counts"),
+      h("button", { className: "B B-outline", style: { flex: 1, minWidth: 0, padding: "0 6px" }, onClick: exportDepletionPDF }, "🖨️ Print"),
+      h("button", { className: "B B-outline", style: { flex: 1, minWidth: 0, padding: "0 6px" }, onClick: exportShowMathPDF }, "⬇️ Math")
+    ),
+    !archived && h("div", { className: "btnrow", style: { padding: "0 0 12px", marginTop: 0 } },
+      h("input", { type: "file", accept: ".xlsx", ref: importRef, onChange: handleOrderGuideImport, style: { display: "none" } }),
+      h("button", { className: "B B-red", style: { flex: 1 }, onClick: () => importRef.current && importRef.current.click() }, "📥 Upload Order Guide")
     ),
     importMsg && h("div", { className: "empty" }, importMsg),
     h("div", { className: "Card" },

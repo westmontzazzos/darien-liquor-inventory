@@ -1337,7 +1337,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.27";
+const APP_VERSION = "v12.28";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1543,6 +1543,10 @@ function downloadPDF({ filename, title, subtitle, sections }) {
       headStyles: { fillColor: [165, 14, 31], textColor: 255, fontStyle: "bold" },
       columnStyles: Object.fromEntries(section.columns.map((c, i) => [i, { halign: c.align || "left", cellWidth: c.width || "auto" }])),
       margin: { top: 66, left: 40, right: 40 },
+      didParseCell: (data) => {
+        const row = data.section === "body" ? section.rows[data.row.index] : null;
+        if (row && row._sub) { data.cell.styles.fillColor = [240, 240, 240]; data.cell.styles.fontStyle = "bold"; }
+      },
     });
     if (section.footerLines && section.footerLines.length) {
       let y = doc.lastAutoTable.finalY + 16;
@@ -2334,6 +2338,35 @@ function DepletionScreen({ master, stock, setStock, received, setReceived, lastW
 
   const unrecognized = archived ? [] : Object.entries(salesTotals).filter(([name]) => !masterNames.has(name));
 
+  // The report exactly as it appears on screen (Product / Depletion / POS Sales / Variance),
+  // one page-run per Liquor / Beer / Wine, with the sub-groups as shaded heading rows.
+  function exportDepletionPDF() {
+    const label = archived ? archived.week_label : "Count " + countNumber;
+    const when = archived ? (archived.archive_date || "") : "LIVE - not yet closed";
+    const columns = [
+      { key: "name", header: "Product", width: 270 },
+      { key: "depletion", header: "Depletion", width: 80, align: "right" },
+      { key: "sales", header: "POS Sales", width: 80, align: "right" },
+      { key: "variance", header: "Variance", width: 80, align: "right" },
+    ];
+    const sections = [];
+    let curTop = null, curSub = null, cur = null;
+    for (const r of rows) {
+      if (r.top !== curTop) {
+        cur = { heading: `${label} - Depletion Report - ${r.top}`, rightNote: when, columns, rows: [] };
+        sections.push(cur); curTop = r.top; curSub = null;
+      }
+      if (r.sub !== curSub) { cur.rows.push({ name: r.sub, depletion: "", sales: "", variance: "", _sub: true }); curSub = r.sub; }
+      cur.rows.push({
+        name: r.name,
+        depletion: fmt2(Math.round(r.depletion * 100) / 100),
+        sales: fmt2(r.sales),
+        variance: fmt2(Math.round(r.variance * 100) / 100),
+      });
+    }
+    downloadPDF({ filename: `Darien-${label.replace(/\s+/g, "-")}-Depletion-Report.pdf`, title: "DARIEN LIQUOR INVENTORY", sections });
+  }
+
   function exportShowMathPDF() {
     const label = archived ? archived.week_label : "Count " + countNumber;
     const columns = [
@@ -2379,6 +2412,7 @@ function DepletionScreen({ master, stock, setStock, received, setReceived, lastW
           "⚠ LIVE — STILL IN PROGRESS, NOT YET CLOSED"),
     h("div", { className: "btnrow", style: { padding: "0 0 12px" } },
       h("button", { className: "B B-outline", onClick: () => onNavigate("counthistory") }, "📚 Count History"),
+      h("button", { className: "B B-outline", onClick: exportDepletionPDF }, "🖨️ Print Report (PDF)"),
       h("button", { className: "B B-outline", onClick: exportShowMathPDF }, "⬇️ Show Math (PDF)"),
       !archived && h("input", { type: "file", accept: ".xlsx", ref: importRef, onChange: handleOrderGuideImport, style: { display: "none" } }),
       !archived && h("button", { className: "B B-red", onClick: () => importRef.current && importRef.current.click() }, "📥 Upload Order Guide")

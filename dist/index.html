@@ -1337,7 +1337,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.29";
+const APP_VERSION = "v12.30";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1563,6 +1563,15 @@ function downloadPDF({ filename, title, subtitle, sections }) {
       }
     }
   });
+  // Page numbers on every printed page ("Page 2 of 5"), bottom centre.
+  const totalPages = doc.internal.getNumberOfPages();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFontSize(8);
+    doc.setTextColor(85, 85, 85);
+    doc.text("Page " + i + " of " + totalPages, pageWidth / 2, pageHeight - 20, { align: "center" });
+  }
   deliverPDF(doc, filename);
 }
 

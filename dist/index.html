@@ -1337,7 +1337,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.32";
+const APP_VERSION = "v12.33";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1865,7 +1865,7 @@ function kmDaysBetween(from, to) {
   return out;
 }
 
-const KM_FN = "/.netlify/functions/km";
+const KM_FN = "https://zazzos-catering.netlify.app/.netlify/functions/km-sales"; // the key lives on the catering site, never here
 let kmLastCallAt = 0;
 const kmSleep = ms => new Promise(r => setTimeout(r, ms));
 // One request at a time, at least 2.5 s apart. 401: stop. 429: wait Retry-After. 500/503/504: back off,
@@ -1879,12 +1879,13 @@ async function kmCall(params, token) {
     kmLastCallAt = Date.now();
     let r;
     try {
-      const res = await fetch(KM_FN + "?" + new URLSearchParams(params).toString(), { headers: { "x-zazzos-token": token } });
+      const res = await fetch(KM_FN + "?" + new URLSearchParams(params).toString(), { headers: { "x-live-pin": token } });
       r = await res.json();
     } catch (e) { r = { ok: false, status: 0, code: "network" }; }
     if (r.ok) return r;
     const fail = () => { const err = new Error(kmExplain(r)); err.km = r; return err; };
     if (r.status === 401) throw fail();
+    if (r.code === "locked") throw fail();
     if (r.status === 429) {
       if (r.code === "quota_exhausted" || r.code === "address_blocked" || tries >= 3) throw fail();
       await kmSleep(Math.max(1, r.retry_after || 5) * 1000);
@@ -1897,8 +1898,9 @@ async function kmCall(params, token) {
 }
 function kmExplain(r) {
   const id = r.request_id ? " (request " + r.request_id + ")" : "";
-  if (r.code === "app_unauthorized") return "The access code was wrong. Enter it again." ;
-  if (r.code === "not_configured") return (r.message || "Not set up on this site.");
+  if (r.code === "app_unauthorized") return "The PIN was wrong. Enter it again.";
+  if (r.code === "locked") return r.message || "Too many wrong PINs. Try again in an hour.";
+  if (r.code === "not_configured") return (r.message || "Kitchen Magic is not set up.");
   if (r.status === 401) return "Kitchen Magic refused the key. Nothing was retried. Tell Phil." + id;
   if (r.status === 403 && r.code === "scope_missing") return "Item sales is not turned on for this key yet. Ask Phil." + id;
   if (r.status === 429) return "Kitchen Magic limit reached (" + (r.code || "429") + "). Try again later." + id;
@@ -1962,7 +1964,7 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
   const [kmBusy, setKmBusy] = useState(null);
   const [kmMsg, setKmMsg] = useState(null);
   const [kmStores, setKmStores] = useState(null);
-  const [kmStore, setKmStore] = useState(() => { try { return localStorage.getItem("km_store") || ""; } catch (e) { return ""; } });
+  const [kmStore, setKmStore] = useState(() => { try { return localStorage.getItem("km_store") || "14866"; } catch (e) { return "14866"; } });
 
   async function runKmPull() {
     if (kmBusy) return;
@@ -1975,7 +1977,7 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
       if (wanted.length === 0) { setKmMsg({ bad: true, text: "No days are selected." }); return; }
       if (kmDaysBetween(kmFrom, kmTo).length > 92) { setKmMsg({ bad: true, text: "Kitchen Magic allows at most 92 days at a time." }); return; }
       let token = ""; try { token = localStorage.getItem("km_access") || ""; } catch (e) {}
-      if (!token) { token = (window.prompt("Enter the Kitchen Magic access code:") || "").trim(); if (!token) return; }
+      if (!token) { token = (window.prompt("Enter the Private Report PIN:") || "").trim(); if (!token) return; }
       setKmBusy("Starting…");
       let store = kmStore;
       if (!store) {
@@ -2179,7 +2181,8 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
       ),
       kmMsg && h("div", { className: "detect", style: { marginTop: 10, color: kmMsg.bad ? "#C8102E" : "#1B6B3A" } }, kmMsg.text),
       h("div", { className: "btnrow" },
-        h("button", { className: "B B-red", onClick: runKmPull, disabled: !!kmBusy }, kmBusy || "Pull from Kitchen Magic")
+        h("button", { className: "B B-red", onClick: runKmPull, disabled: !!kmBusy }, kmBusy || "Pull from Kitchen Magic"),
+        session.length > 0 && h("button", { className: "B B-outline", disabled: !!kmBusy, onClick: () => { if (window.confirm("Clear all loaded sales data? Stock counts, Received and saved counts are not touched.")) { clearSession(); setKmMsg(null); } } }, "Clear Sales Data")
       )
     ),
     h("div", { className: "Card" },

@@ -1337,7 +1337,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.30";
+const APP_VERSION = "v12.32";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1790,6 +1790,164 @@ function ReceivedScreen({ master, received, setReceived, onHome, archivedCounts,
   );
 }
 
+/* ───────────────────────── KITCHEN MAGIC PULL ─────────────────────────
+   Read-only. The browser talks only to this site's own function (/.netlify/functions/km);
+   the Kitchen Magic key never reaches the browser. Rows are rewritten into the same text
+   layout the Speedline parsers already read, so every parser, the PLU editor and the
+   Close Count checks work unchanged. */
+const KM_ITEM_CATEGORIES = { "beer": "beer", "carryout": "carryout", "liquor": "liquor", "wine": "wine",
+  "specialty drinks": "specialty", "specialty": "specialty", "non-alcoholic": "nonalcoholic", "non alcoholic": "nonalcoholic" };
+const KM_MOD_CATEGORIES = { "bucket bottles": "bucket_bottles", "bucket": "bucket", "high noon": "highnoon",
+  "vodkade": "vodkade", "non-alcoholic": "nonalcoholic_modifier", "non alcoholic": "nonalcoholic_modifier" };
+const KM_SIZED_TYPES = { liquor: /^(Neat|Rocks|Short|Tall|Double|Shot|Mixed|Martini)$/, wine: /^(Bottle|Glass)$/ };
+const KM_CATEGORY_LABEL = { beer: "Beer", carryout: "Carryout", liquor: "Liquor", wine: "Wine", specialty: "Specialty Drinks", nonalcoholic: "Non-Alcoholic",
+  bucket_bottles: "Bucket Bottles", bucket: "Bucket", highnoon: "High Noon", vodkade: "Vodkade", nonalcoholic_modifier: "Non-Alcoholic" };
+
+function kmClean(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
+function kmMoney(n) { return (Math.round((Number(n) || 0) * 100) / 100).toFixed(2); }
+
+// Turns Kitchen Magic rows of one report type into Speedline-layout text. Returns { text, flags }.
+// Any row that cannot be written in a layout the parsers read is reported, never dropped silently.
+function kmRowsToText(type, rows) {
+  const flags = [];
+  const label = KM_CATEGORY_LABEL[type] || type;
+  const out = ["Category: " + label];
+  const sized = KM_SIZED_TYPES[type];
+  const isMod = type in { bucket_bottles: 1, bucket: 1, highnoon: 1, vodkade: 1, nonalcoholic_modifier: 1 };
+  const agg = new Map(); // plu|name[|size] -> { plu, name, size, qty, price }
+  for (const r of rows) {
+    const plu = kmClean(r.plu), name = kmClean(r.name), size = kmClean(r.size_name);
+    const qtyRaw = isMod ? Number(r.item_quantity) : Number(r.quantity);
+    const where = type + ' PLU ' + (plu || "?") + ' ("' + name + '")';
+    if (!isFinite(qtyRaw)) { flags.push("Kitchen Magic row not read (no quantity): " + where); continue; }
+    if (!/^\d{4,9}$/.test(plu) || (isMod && !/^\d{4,5}$/.test(plu))) { flags.push("Kitchen Magic row not read (PLU '" + plu + "' is not 4 or more digits): " + where + ", qty " + qtyRaw); continue; }
+    if (!name) { flags.push("Kitchen Magic row not read (no name): " + where); continue; }
+    if (sized) {
+      if (!size) continue; // unsized rows of a sized category are not part of the Sizes Sold report
+      if (!sized.test(size)) { flags.push("Kitchen Magic row not read (size '" + size + "'): " + where + ", qty " + qtyRaw); continue; }
+    }
+    if (Math.round(qtyRaw) !== qtyRaw) flags.push("Kitchen Magic quantity is not a whole number (" + qtyRaw + ", rounded): " + where);
+    const key = plu + "|" + name + (sized ? "|" + size : "");
+    const cur = agg.get(key) || { plu, name, size, qty: 0, price: 0 };
+    cur.qty += Math.round(qtyRaw);
+    cur.price += Number(r.price) || 0;
+    agg.set(key, cur);
+  }
+  for (const a of agg.values()) {
+    if (isMod) out.push(a.plu + " " + a.name + " " + a.qty);
+    else if (sized) out.push(a.plu + " " + a.name + " " + a.size + " " + a.qty + " " + kmMoney(a.price));
+    else out.push(a.plu + " " + a.name + " " + a.qty + " " + kmMoney(a.price) + " 0.00");
+  }
+  return { text: out.join("\n"), flags };
+}
+
+// Groups one Kitchen Magic answer into report types by category name.
+function kmGroupRows(rows, catMap) {
+  const byType = {}, unused = {};
+  for (const r of rows) {
+    const cat = kmClean(r.category);
+    const type = catMap[cat.toLowerCase()];
+    if (type) (byType[type] = byType[type] || []).push(r);
+    else unused[cat || "(no category)"] = (unused[cat || "(no category)"] || 0) + 1;
+  }
+  return { byType, unused };
+}
+
+function kmRowsOf(data, names) {
+  for (const n of names) if (Array.isArray(data[n])) return data[n];
+  for (const v of Object.values(data)) if (Array.isArray(v) && v.length && typeof v[0] === "object" && ("plu" in v[0] || "category" in v[0])) return v;
+  return [];
+}
+function kmDaysBetween(from, to) {
+  const out = [];
+  const d = new Date(from + "T12:00:00Z"), end = new Date(to + "T12:00:00Z");
+  while (d <= end) { out.push(d.toISOString().slice(0, 10)); d.setUTCDate(d.getUTCDate() + 1); }
+  return out;
+}
+
+const KM_FN = "/.netlify/functions/km";
+let kmLastCallAt = 0;
+const kmSleep = ms => new Promise(r => setTimeout(r, ms));
+// One request at a time, at least 2.5 s apart. 401: stop. 429: wait Retry-After. 500/503/504: back off,
+// 3 tries at most. Every other error: stop, no retry.
+async function kmCall(params, token) {
+  let tries = 0;
+  for (;;) {
+    tries++;
+    const wait = kmLastCallAt + 2500 - Date.now();
+    if (wait > 0) await kmSleep(wait);
+    kmLastCallAt = Date.now();
+    let r;
+    try {
+      const res = await fetch(KM_FN + "?" + new URLSearchParams(params).toString(), { headers: { "x-zazzos-token": token } });
+      r = await res.json();
+    } catch (e) { r = { ok: false, status: 0, code: "network" }; }
+    if (r.ok) return r;
+    const fail = () => { const err = new Error(kmExplain(r)); err.km = r; return err; };
+    if (r.status === 401) throw fail();
+    if (r.status === 429) {
+      if (r.code === "quota_exhausted" || r.code === "address_blocked" || tries >= 3) throw fail();
+      await kmSleep(Math.max(1, r.retry_after || 5) * 1000);
+      continue;
+    }
+    const retryable = r.status === 0 || r.status === 500 || r.status === 504 || r.code === "service_unavailable";
+    if (retryable && tries < 3) { await kmSleep(2000 * Math.pow(2, tries - 1)); continue; }
+    throw fail();
+  }
+}
+function kmExplain(r) {
+  const id = r.request_id ? " (request " + r.request_id + ")" : "";
+  if (r.code === "app_unauthorized") return "The access code was wrong. Enter it again." ;
+  if (r.code === "not_configured") return (r.message || "Not set up on this site.");
+  if (r.status === 401) return "Kitchen Magic refused the key. Nothing was retried. Tell Phil." + id;
+  if (r.status === 403 && r.code === "scope_missing") return "Item sales is not turned on for this key yet. Ask Phil." + id;
+  if (r.status === 429) return "Kitchen Magic limit reached (" + (r.code || "429") + "). Try again later." + id;
+  if (r.code === "result_too_large") return "Too much data for one pull. Use a shorter date range." + id;
+  return "Kitchen Magic error " + (r.status || "no answer") + " " + (r.code || "") + "." + id;
+}
+
+// Fetches one unbroken run of closed days: raw item and modifier rows.
+async function kmFetchRange(store, from, to, token, onStep) {
+  onStep && onStep("Item sales " + from + " to " + to + "…");
+  const items = await kmCall({ op: "item-sales", store, from, to }, token);
+  onStep && onStep("Modifier sales " + from + " to " + to + "…");
+  const mods = await kmCall({ op: "modifier-sales", store, from, to }, token);
+  const iData = items.data || {}, mData = mods.data || {};
+  return {
+    itemRows: kmRowsOf(iData, ["items"]),
+    modRows: kmRowsOf(mData, ["modifiers", "items"]),
+    days: (iData.days || []).map(d => d.business_date),
+    notices: [...(items.notices || []), ...(mods.notices || [])],
+  };
+}
+// Turns the rows of all runs together into Speedline-layout sources (sizes and PLUs add up across runs).
+function kmBuildSources(itemRows, modRows, name) {
+  const gi = kmGroupRows(itemRows, KM_ITEM_CATEGORIES);
+  const gm = kmGroupRows(modRows, KM_MOD_CATEGORIES);
+  const sources = {}, flags = [];
+  for (const [type, rows] of Object.entries(gi.byType)) { const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); }
+  for (const [type, rows] of Object.entries(gm.byType)) { if (sources[type]) continue; const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); }
+  return { sources, flags, unusedItems: gi.unused, unusedMods: gm.unused };
+}
+// Groups sorted YYYY-MM-DD days into unbroken runs: ["a","b"] -> [[a,b]], with a gap -> two runs.
+function kmRuns(days) {
+  const runs = [];
+  for (const d of days) {
+    const last = runs[runs.length - 1];
+    if (last && kmDaysBetween(last[last.length - 1], d).length === 2) last.push(d); else runs.push([d]);
+  }
+  return runs;
+}
+function kmRangeLabel(days) {
+  return kmRuns(days).map(r => r.length === 1 ? r[0].slice(5) : r[0].slice(5) + " to " + r[r.length - 1].slice(5)).join(", ");
+}
+function kmIso(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+function kmDefaultRange() {
+  const to = new Date(); to.setDate(to.getDate() - 1);
+  const from = new Date(to); from.setDate(from.getDate() - 13);
+  return [kmIso(from), kmIso(to)];
+}
+
 /* ───────────────────────── SPEEDLINE SCREEN ───────────────────────── */
 function SpeedlineScreen({ master, session, setSession, onHome }) {
   const [manualType, setManualType] = useState("");
@@ -1798,6 +1956,65 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
   const [detectedFiles, setDetectedFiles] = useState({});
   const [unrecognizedNames, setUnrecognizedNames] = useState([]);
   const fileRef = useRef(null);
+  const [kmFrom, setKmFrom] = useState(() => kmDefaultRange()[0]);
+  const [kmTo, setKmTo] = useState(() => kmDefaultRange()[1]);
+  const [kmOff, setKmOff] = useState({});
+  const [kmBusy, setKmBusy] = useState(null);
+  const [kmMsg, setKmMsg] = useState(null);
+  const [kmStores, setKmStores] = useState(null);
+  const [kmStore, setKmStore] = useState(() => { try { return localStorage.getItem("km_store") || ""; } catch (e) { return ""; } });
+
+  async function runKmPull() {
+    if (kmBusy) return;
+    setKmMsg(null);
+    try {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(kmFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(kmTo) || kmFrom > kmTo) { setKmMsg({ bad: true, text: "Pick a start date on or before the end date." }); return; }
+      if (kmTo >= kmIso(new Date())) { setKmMsg({ bad: true, text: "The end date must be a day that has already closed (yesterday or earlier)." }); return; }
+      const todayIso = kmIso(new Date());
+      const wanted = kmDaysBetween(kmFrom, kmTo).filter(d => d < todayIso && !kmOff[d]);
+      if (wanted.length === 0) { setKmMsg({ bad: true, text: "No days are selected." }); return; }
+      if (kmDaysBetween(kmFrom, kmTo).length > 92) { setKmMsg({ bad: true, text: "Kitchen Magic allows at most 92 days at a time." }); return; }
+      let token = ""; try { token = localStorage.getItem("km_access") || ""; } catch (e) {}
+      if (!token) { token = (window.prompt("Enter the Kitchen Magic access code:") || "").trim(); if (!token) return; }
+      setKmBusy("Starting…");
+      let store = kmStore;
+      if (!store) {
+        setKmBusy("Finding the Darien location…");
+        const st = await kmCall({ op: "stores" }, token);
+        const list = (st.data || []).map(x => ({ code: x.store_code, name: x.name }));
+        const dar = list.filter(x => /darien/i.test(x.name || ""));
+        try { localStorage.setItem("km_access", token); } catch (e) {}
+        if (dar.length !== 1) { setKmStores(list); setKmMsg({ bad: true, text: "Choose the Darien location below, then pull again." }); return; }
+        store = dar[0].code; setKmStore(store);
+        try { localStorage.setItem("km_store", store); } catch (e) {}
+      }
+      if (session.length > 0 && !window.confirm("This will clear the current Speedline data and replace it with Kitchen Magic data for " + kmRangeLabel(wanted) + ". Continue?")) return;
+      const itemRows = [], modRows = [], gotDays = [], notices = [];
+      for (const run of kmRuns(wanted)) {
+        const got = await kmFetchRange(store, run[0], run[run.length - 1], token, setKmBusy);
+        itemRows.push(...got.itemRows); modRows.push(...got.modRows); gotDays.push(...got.days); notices.push(...got.notices);
+      }
+      try { localStorage.setItem("km_access", token); } catch (e) {}
+      const label = "Kitchen Magic " + kmRangeLabel(wanted);
+      const built = kmBuildSources(itemRows, modRows, label);
+      const seen = Object.keys(Object.assign({}, built.unusedItems, built.unusedMods));
+      if (Object.keys(built.sources).length === 0) { setKmMsg({ bad: true, text: "Kitchen Magic answered, but none of its categories matched. Categories seen: " + (seen.join(", ") || "none") + (gotDays.length === 0 ? ". No closed days in that selection." : "") }); return; }
+      const result = buildBatchResult(built.sources, master);
+      result.flags.push(...built.flags);
+      setSession([{ label, type: "batch", sources: built.sources, result, addedAt: new Date().toLocaleTimeString(), km: { days: gotDays.slice().sort() } }]);
+      const loaded = [...new Set(gotDays)].sort();
+      const missing = wanted.filter(d => !loaded.includes(d));
+      let text = "Loaded " + loaded.length + " of " + wanted.length + " selected days (" + (kmRangeLabel(loaded) || "none") + "): " + Object.keys(built.sources).map(t => REPORT_LABELS[t] || t).join(", ") + ".";
+      if (missing.length) text += " Selected but not returned: " + missing.map(d => d.slice(5)).join(", ") + ".";
+      const unusedAll = Object.keys(built.unusedItems).concat(Object.keys(built.unusedMods));
+      if (unusedAll.length) text += " Categories not used: " + [...new Set(unusedAll)].join(", ") + ".";
+      for (const n of notices) if (n.severity !== "info") text += " Kitchen Magic notice: " + n.message;
+      setKmMsg({ bad: missing.length > 0, text });
+    } catch (e) {
+      if (e.km && e.km.code === "app_unauthorized") { try { localStorage.removeItem("km_access"); } catch (x) {} }
+      setKmMsg({ bad: true, text: e.message || "Kitchen Magic pull failed." });
+    } finally { setKmBusy(null); }
+  }
 
   function handlePasteChange(v) {
     setRawText(v);
@@ -1924,6 +2141,45 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
       ),
       detectedTypeKeys.length > 0 && h("div", { className: "btnrow" },
         h("button", { className: "B B-red", onClick: runBatchParse }, "Parse All Files & Add to Session")
+      )
+    ),
+    h("div", { className: "Card" },
+      h("div", { className: "Card-title" }, "Pull from Kitchen Magic"),
+      h("div", { className: "empty" }, "Pick the days (green = included). Reads closed business days straight from the POS. Replaces the current session."),
+      h("div", { className: "row", style: { marginTop: 8 } },
+        h("div", null, h("label", null, "From"), h("input", { type: "date", value: kmFrom, onChange: e => setKmFrom(e.target.value) })),
+        h("div", null, h("label", null, "To (a closed day)"), h("input", { type: "date", value: kmTo, onChange: e => setKmTo(e.target.value) }))
+      ),
+      (() => {
+        const todayIso = kmIso(new Date());
+        const days = kmDaysBetween(kmFrom, kmTo).slice(0, 92);
+        if (!days.length) return null;
+        const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const lead = new Date(days[0] + "T12:00:00").getDay();
+        const cells = [];
+        for (let i = 0; i < lead; i++) cells.push(h("div", { key: "pad" + i }));
+        for (const d of days) {
+          const closed = d < todayIso, on = closed && !kmOff[d];
+          cells.push(h("button", { key: d, disabled: !closed, onClick: () => setKmOff(Object.assign({}, kmOff, { [d]: !kmOff[d] })),
+            style: { padding: "6px 0", fontSize: 12, borderRadius: 6, border: "1px solid " + (on ? "#1B6B3A" : "#bbb"), background: on ? "#1B6B3A" : "#fff", color: on ? "#fff" : "#555", opacity: closed ? 1 : 0.35, cursor: closed ? "pointer" : "default" } },
+            h("div", { style: { fontSize: 10 } }, wd[new Date(d + "T12:00:00").getDay()]), d.slice(5).replace("-", "/")));
+        }
+        const nSel = days.filter(d => d < todayIso && !kmOff[d]).length;
+        return h("div", { style: { marginTop: 10 } },
+          h("div", { style: { display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4 } }, cells),
+          h("div", { style: { display: "flex", gap: 8, alignItems: "center", marginTop: 8, fontSize: 12 } },
+            h("span", null, nSel + " day" + (nSel === 1 ? "" : "s") + " selected"),
+            h("button", { className: "B B-outline", style: { padding: "4px 10px" }, onClick: () => setKmOff({}) }, "Select all"),
+            h("button", { className: "B B-outline", style: { padding: "4px 10px" }, onClick: () => { const o = {}; for (const d of days) o[d] = true; setKmOff(o); } }, "Clear")));
+      })(),
+      kmStores && h("div", { className: "row", style: { marginTop: 8 } },
+        h("div", null, h("label", null, "Darien location"),
+          h("select", { value: kmStore, onChange: e => { setKmStore(e.target.value); try { localStorage.setItem("km_store", e.target.value); } catch (x) {} } },
+            h("option", { value: "" }, "Choose…"), kmStores.map(x => h("option", { key: x.code, value: x.code }, x.name + " (" + x.code + ")"))))
+      ),
+      kmMsg && h("div", { className: "detect", style: { marginTop: 10, color: kmMsg.bad ? "#C8102E" : "#1B6B3A" } }, kmMsg.text),
+      h("div", { className: "btnrow" },
+        h("button", { className: "B B-red", onClick: runKmPull, disabled: !!kmBusy }, kmBusy || "Pull from Kitchen Magic")
       )
     ),
     h("div", { className: "Card" },

@@ -113,7 +113,7 @@ code{background:#F5F5F5;padding:1px 5px;border-radius:3px;font-size:12px;}
 <body>
 <div id="root"></div>
 <script>
-const { useState, useRef, useEffect } = React;
+const { useState, useRef, useEffect, useMemo } = React;
 const h = React.createElement;
 
 /* ───────────────────────── PLU MAPS ─────────────────────────
@@ -333,6 +333,52 @@ const MASTER_DATA = [
 // Kegs marked active:false above are hidden from all live counting/depletion screens.
 // Historical (already-closed) counts still show them as they were actually counted.
 const ACTIVE_MASTER_DATA = MASTER_DATA.filter(p => p.active !== false);
+
+/* ───────────────────── SHARED PRODUCT LIST (edited inside the app) ─────────────────────
+   Once the first edit is saved, the list lives in the database table darien_products and replaces
+   the built-in list above on every device. Products are never deleted, only retired (active:false),
+   so history keeps its names. A renamed product remembers its former names (aka); sales names,
+   saved counts and open counts under the old name are mapped to the new one. */
+const AKA_MAP = {}; // former name -> current name
+const AKA_ADDED = [];
+function applyMasterRows(rows) {
+  const items = rows.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0)).map(r => {
+    const it = { id: r.id, name: r.name, category: r.category, locations: Array.isArray(r.locations) ? r.locations : [], vendor: r.vendor, orderUnit: r.order_unit, aka: Array.isArray(r.aka) ? r.aka : [] };
+    if (r.active === false) it.active = false;
+    return it;
+  });
+  MASTER_DATA.length = 0; MASTER_DATA.push(...items);
+  ACTIVE_MASTER_DATA.length = 0; ACTIVE_MASTER_DATA.push(...items.filter(p => p.active !== false));
+  for (const k of Object.keys(AKA_MAP)) delete AKA_MAP[k];
+  for (const k of AKA_ADDED.splice(0)) delete NAME_ALIASES[k];
+  for (const it of items) for (const old of it.aka) if (old && old !== it.name) { AKA_MAP[old] = it.name; NAME_ALIASES[old] = it.name; AKA_ADDED.push(old); }
+}
+function remapNameKeys(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  let changed = false; const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const nk = AKA_MAP[k] || k;
+    if (nk !== k) { changed = true; if (Object.prototype.hasOwnProperty.call(obj, nk)) continue; }
+    out[nk] = v;
+  }
+  return changed ? out : obj;
+}
+function remapArchive(c) {
+  if (!Object.keys(AKA_MAP).length) return c;
+  const o = c.orders;
+  return Object.assign({}, c, {
+    sealed_counts: remapNameKeys(c.sealed_counts), open_counts: remapNameKeys(c.open_counts), pos_sales: remapNameKeys(c.pos_sales),
+    orders: o ? Object.assign({}, o, { last_week: remapNameKeys(o.last_week), received: remapNameKeys(o.received) }) : o,
+  });
+}
+async function sbUpsertRows(table, rows, conflict) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?on_conflict=${conflict}`, {
+    method: "POST",
+    headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify(rows)
+  });
+  return res.ok;
+}
 
 const PLU_MAPS = {
   beer: {
@@ -1337,7 +1383,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.33";
+const APP_VERSION = "v12.34";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1459,6 +1505,7 @@ function Home({ onNavigate, onClearAll }) {
     { key: "depletion", role: "Depletion Report", name: "Theoretical vs actual", icon: "📊" },
     { key: "closeout", role: "Closeout Week", name: "Archive this count", icon: "🔒" },
     { key: "analysis", role: "Analysis", name: "Speedline output, comparisons, organization", icon: "🔎" },
+    { key: "products", role: "Products", name: "Add, rename, retire", icon: "🏷️" },
   ];
   return h("div", { className: "Login" },
     h("div", { className: "Login-brand" },
@@ -1914,11 +1961,13 @@ async function kmFetchRange(store, from, to, token, onStep) {
   const items = await kmCall({ op: "item-sales", store, from, to }, token);
   onStep && onStep("Modifier sales " + from + " to " + to + "…");
   const mods = await kmCall({ op: "modifier-sales", store, from, to }, token);
-  const iData = items.data || {}, mData = mods.data || {};
+  // Kitchen Magic answers with "data" as a list (one entry per store); accept a single object too.
+  const asList = r => Array.isArray(r.data) ? r.data : (r.data ? [r.data] : []);
+  const iList = asList(items), mList = asList(mods);
   return {
-    itemRows: kmRowsOf(iData, ["items"]),
-    modRows: kmRowsOf(mData, ["modifiers", "items"]),
-    days: (iData.days || []).map(d => d.business_date),
+    itemRows: iList.flatMap(d => kmRowsOf(d, ["items"])),
+    modRows: mList.flatMap(d => kmRowsOf(d, ["modifiers", "items"])),
+    days: iList.flatMap(d => (d.days || []).map(x => x.business_date)),
     notices: [...(items.notices || []), ...(mods.notices || [])],
   };
 }
@@ -2889,6 +2938,131 @@ function CountHistoryScreen({ archivedCounts, onHome, onRefresh }) {
 /* ───────────────────────── APP SHELL ───────────────────────── */
 const STORAGE_KEY = "darien_liquor_state_v1";
 
+
+/* ───────────────────────── PRODUCTS (add, rename, retire) ───────────────────────── */
+const PRODUCT_LOCATIONS = ["Bar", "Front", "Office", "Outside"];
+const PRODUCT_UNITS = ["Btl", "Can", "Case", "Keg"];
+function newId() { try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (e) {} return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16); }); }
+function productChanges(base, items) {
+  const out = [];
+  items.forEach((it, i) => {
+    const b = base[i];
+    if (it._new) { out.push("Added: " + it.name + " (" + it.category + ", " + it.vendor + ", " + it.orderUnit + ")"); return; }
+    if (!b) return;
+    if (b.name !== it.name) out.push("Renamed: " + b.name + " → " + it.name);
+    if ((b.active !== false) !== (it.active !== false)) out.push((it.active === false ? "Retired: " : "Restored: ") + it.name);
+    if (b.category !== it.category) out.push(it.name + ": category " + b.category + " → " + it.category);
+    if (b.vendor !== it.vendor) out.push(it.name + ": vendor " + b.vendor + " → " + it.vendor);
+    if (b.orderUnit !== it.orderUnit) out.push(it.name + ": unit " + b.orderUnit + " → " + it.orderUnit);
+    if (JSON.stringify(b.locations) !== JSON.stringify(it.locations)) out.push(it.name + ": locations " + (b.locations.join(", ") || "none") + " → " + (it.locations.join(", ") || "none"));
+  });
+  return out;
+}
+function ProductsScreen({ status, onSaved, onHome }) {
+  const [base] = useState(() => JSON.parse(JSON.stringify(MASTER_DATA)));
+  const [items, setItems] = useState(() => JSON.parse(JSON.stringify(MASTER_DATA)));
+  const [open, setOpen] = useState(null);
+  const [q, setQ] = useState("");
+  const [showRetired, setShowRetired] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState({ name: "", category: "Beer", vendor: "Name Needed", orderUnit: "Btl", locations: [] });
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const categories = [...new Set(MASTER_DATA.map(p => p.category))].sort();
+  const vendors = [...new Set(MASTER_DATA.map(p => p.vendor))].sort();
+  const changes = productChanges(base, items);
+  const canSave = status === "shared" || status === "builtin";
+  const set = (i, f, v) => setItems(prev => prev.map((it, k) => k === i ? Object.assign({}, it, { [f]: v }) : it));
+  const toggleLoc = (i, loc) => setItems(prev => prev.map((it, k) => k === i ? Object.assign({}, it, { locations: it.locations.includes(loc) ? it.locations.filter(l => l !== loc) : [...it.locations, loc] }) : it));
+  function addProduct() {
+    const name = draft.name.trim();
+    if (!name || !draft.category.trim()) { setMsg({ bad: true, text: "A new product needs a name and a category." }); return; }
+    if (items.some(it => it.name.toLowerCase() === name.toLowerCase())) { setMsg({ bad: true, text: name + " is already in the list." }); return; }
+    setItems(prev => [...prev, { id: newId(), name, category: draft.category.trim(), vendor: draft.vendor.trim() || "Name Needed", orderUnit: draft.orderUnit, locations: draft.locations, aka: [], _new: true }]);
+    setDraft({ name: "", category: "Beer", vendor: "Name Needed", orderUnit: "Btl", locations: [] });
+    setAdding(false); setMsg(null);
+  }
+  async function save() {
+    if (!changes.length || busy) return;
+    const seen = new Set();
+    for (const it of items) {
+      const n = it.name.trim().toLowerCase();
+      if (!n || !it.category.trim()) { setMsg({ bad: true, text: "Every product needs a name and a category." }); return; }
+      if (seen.has(n)) { setMsg({ bad: true, text: "Two products are named " + it.name + ". Names must be different." }); return; }
+      seen.add(n);
+    }
+    const note = status === "builtin" ? "\n\nThis is the first save: the whole product list moves into the shared list." : "";
+    if (!window.confirm("Save these changes for everyone?\n\n" + changes.slice(0, 25).join("\n") + (changes.length > 25 ? "\n...and " + (changes.length - 25) + " more" : "") + note)) return;
+    setBusy(true); setMsg(null);
+    const seeding = status !== "shared";
+    const rows = [];
+    items.forEach((it, i) => {
+      const b = base[i];
+      const changed = it._new || !b || JSON.stringify(Object.assign({}, b, { active: b.active !== false })) !== JSON.stringify(Object.assign({}, it, { active: it.active !== false }));
+      if (!seeding && !changed) return;
+      const aka = (it.aka || []).slice();
+      if (b && b.name !== it.name && !aka.includes(b.name)) aka.push(b.name);
+      rows.push({ id: it.id || newId(), name: it.name.trim(), category: it.category.trim(), vendor: (it.vendor || "Name Needed").trim(), order_unit: it.orderUnit, locations: it.locations, active: it.active !== false, aka, sort: i, updated_at: new Date().toISOString() });
+    });
+    const ok = await sbUpsertRows("darien_products", rows, "id");
+    if (!ok) { setBusy(false); setMsg({ bad: true, text: "Couldn't save. Nothing was changed. Try again." }); return; }
+    await onSaved();
+    setBusy(false);
+  }
+  const needle = q.trim().toLowerCase();
+  const shown = items.map((it, i) => ({ it, i })).filter(({ it }) => (showRetired || it.active !== false) && (!needle || (it.name + " " + it.category + " " + it.vendor).toLowerCase().includes(needle)));
+  const retiredCount = items.filter(it => it.active === false).length;
+  const field = { width: "100%", padding: "8px", fontSize: 14, border: "1px solid #bbb", borderRadius: 6, boxSizing: "border-box" };
+  const lab = { fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "#666", margin: "8px 0 3px" };
+  const editor = (it, i, isDraft) => {
+    const get = f => isDraft ? draft[f] : it[f];
+    const put = (f, v) => isDraft ? setDraft(p => Object.assign({}, p, { [f]: v })) : set(i, f, v);
+    const locs = get("locations");
+    const tog = loc => isDraft ? setDraft(p => Object.assign({}, p, { locations: p.locations.includes(loc) ? p.locations.filter(l => l !== loc) : [...p.locations, loc] })) : toggleLoc(i, loc);
+    return h("div", null,
+      h("div", { style: lab }, "Name"), h("input", { style: field, value: get("name"), onChange: e => put("name", e.target.value) }),
+      h("div", { style: lab }, "Category"), h("input", { style: field, list: "pcats", value: get("category"), onChange: e => put("category", e.target.value) }),
+      h("div", { style: lab }, "Vendor"), h("input", { style: field, list: "pvendors", value: get("vendor"), onChange: e => put("vendor", e.target.value) }),
+      h("div", { style: lab }, "Order unit"), h("select", { style: field, value: get("orderUnit"), onChange: e => put("orderUnit", e.target.value) }, PRODUCT_UNITS.map(u => h("option", { key: u, value: u }, u))),
+      h("div", { style: lab }, "Locations"),
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: 10 } }, PRODUCT_LOCATIONS.map(loc => h("label", { key: loc, style: { fontSize: 14, display: "flex", alignItems: "center", gap: 4 } }, h("input", { type: "checkbox", checked: locs.includes(loc), onChange: () => tog(loc) }), loc))));
+  };
+  return h(React.Fragment, null,
+    h(ScreenHeader, { onHome }),
+    h("main", { className: "Page" },
+      h("datalist", { id: "pcats" }, categories.map(c => h("option", { key: c, value: c }))),
+      h("datalist", { id: "pvendors" }, vendors.map(v => h("option", { key: v, value: v }))),
+      h("div", { className: "Card" },
+        h("div", { className: "Card-title" }, "Products", h("span", { className: "CatBadge" }, items.filter(it => it.active !== false).length + " active")),
+        status === "missing" && h("div", { className: "detect", style: { color: "#C8102E" } }, "The shared product list isn't set up yet, so edits can't be saved. One-time setup needed."),
+        status === "builtin" && h("div", { className: "empty" }, "Your first save moves the whole product list into the shared list. After that, every device uses it."),
+        status === "loading" && h("div", { className: "empty" }, "Loading…"),
+        msg && h("div", { className: "detect", style: { marginTop: 8, color: msg.bad ? "#C8102E" : "#1B6B3A" } }, msg.text),
+        h("div", { className: "btnrow", style: { marginTop: 10 } },
+          h("button", { className: "B B-red", disabled: !canSave || !changes.length || busy, onClick: save }, busy ? "Saving…" : "Save changes" + (changes.length ? " (" + changes.length + ")" : "")),
+          h("button", { className: "B B-outline", disabled: busy || !changes.length, onClick: () => { if (window.confirm("Throw away your unsaved edits?")) { setItems(JSON.parse(JSON.stringify(base))); setOpen(null); setMsg(null); } } }, "Discard"),
+          h("button", { className: "B B-outline", disabled: busy, onClick: () => setAdding(!adding) }, adding ? "Cancel" : "+ Add product")),
+        adding && h("div", { style: { marginTop: 10, padding: 10, border: "2px solid #1B6B3A", borderRadius: 8 } },
+          editor(null, -1, true),
+          h("div", { className: "btnrow", style: { marginTop: 10 } }, h("button", { className: "B B-red", onClick: addProduct }, "Add to list")),
+          h("div", { className: "empty", style: { marginTop: 6 } }, "It shows up in Current Stock and Received after you press Save changes. Sales only count for it once its PLU is mapped.")),
+        h("input", { style: Object.assign({}, field, { marginTop: 12 }), placeholder: "Search name, category or vendor", value: q, onChange: e => setQ(e.target.value) }),
+        retiredCount > 0 && h("label", { style: { fontSize: 13, display: "flex", gap: 6, alignItems: "center", marginTop: 8 } }, h("input", { type: "checkbox", checked: showRetired, onChange: e => setShowRetired(e.target.checked) }), "Show retired (" + retiredCount + ")"),
+        h("div", { style: { marginTop: 10 } }, shown.map(({ it, i }) => {
+          const isOpen = open === i;
+          const retired = it.active === false;
+          return h("div", { key: it.id || ("b" + i), style: { borderTop: "1px solid #e4e4e4", padding: "8px 0", opacity: retired ? 0.6 : 1 } },
+            h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }, onClick: () => setOpen(isOpen ? null : i) },
+              h("div", null, h("div", { style: { fontWeight: 700 } }, it.name, retired ? "  (retired)" : "", it._new ? "  (new)" : ""),
+                h("div", { style: { fontSize: 12, color: "#777" } }, it.category + " · " + it.vendor + " · " + (it.locations.join(", ") || "no location"))),
+              h("div", { style: { fontSize: 18, color: "#999" } }, isOpen ? "▲" : "▼")),
+            isOpen && h("div", { style: { marginTop: 6 } }, editor(it, i, false),
+              h("div", { className: "btnrow", style: { marginTop: 10 } },
+                retired ? h("button", { className: "B B-outline", onClick: () => set(i, "active", true) }, "Restore")
+                  : h("button", { className: "B B-outline", style: { color: "#C8102E" }, onClick: () => { if (window.confirm("Retire " + it.name + "? It disappears from counts and orders. Past counts keep it.")) set(i, "active", false); } }, "Retire (we no longer carry it)"))));
+        })))));
+}
+
 function App() {
   const [screen, setScreen] = useState("home");
   const [stock, setStock] = useState({});
@@ -2896,14 +3070,31 @@ function App() {
   const [lastWeek, setLastWeek] = useState({});
   const [session, setSession] = useState([]);
   const [manualCounts, setManualCounts] = useState({});
-  const [archivedCounts, setArchivedCounts] = useState([]); // from Supabase darien_archives — real persistent history
+  const [archivedRaw, setArchivedRaw] = useState([]); // from the database darien_archives — real persistent history
+  const [masterVersion, setMasterVersion] = useState(0);
+  const [masterStatus, setMasterStatus] = useState("loading"); // loading | shared | builtin | missing
+  const archivedCounts = useMemo(() => archivedRaw.map(remapArchive), [archivedRaw, masterVersion]);
+  const activeMaster = useMemo(() => ACTIVE_MASTER_DATA.slice(), [masterVersion]);
+  async function loadMaster() {
+    try {
+      const rows = await sbGet("darien_products", "select=*&order=sort.asc");
+      if (rows.length) { applyMasterRows(rows); setMasterStatus("shared"); } else setMasterStatus("builtin");
+      setMasterVersion(v => v + 1);
+    } catch (e) { setMasterStatus("missing"); }
+  }
+  useEffect(() => { loadMaster(); }, []);
+  // Old names on open counts follow a renamed product to its new name.
+  useEffect(() => {
+    if (!Object.keys(AKA_MAP).length) return;
+    setStock(p => remapNameKeys(p)); setReceived(p => remapNameKeys(p)); setManualCounts(p => remapNameKeys(p));
+  }, [masterVersion]);
   const [selectedCount, setSelectedCount] = useState("current"); // "current" or an archive row id
   const [loaded, setLoaded] = useState(false);
 
   async function refreshArchives() {
     try {
       const rows = await sbGet("darien_archives", "select=*&order=created_at.asc");
-      setArchivedCounts(rows);
+      setArchivedRaw(rows);
     } catch (e) { console.error("Failed to load archived counts:", e); }
   }
   useEffect(() => { refreshArchives(); }, []);
@@ -2984,19 +3175,28 @@ function App() {
     setScreen("home");
   }
   const goHome = () => setScreen("home");
+  const navTo = (k) => {
+    if (k === "products") {
+      const pw = window.prompt("Enter password to edit products:");
+      if (pw === null) return;
+      if (pw !== "1234") { window.alert("Incorrect password."); return; }
+    }
+    setScreen(k);
+  };
 
   return h(React.Fragment, null,
-    screen === "home" && h(Home, { onNavigate: setScreen, onClearAll: clearAll }),
-    screen === "stock" && h(StockScreen, { master: ACTIVE_MASTER_DATA, stock, setStock, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
-    screen === "received" && h(ReceivedScreen, { master: ACTIVE_MASTER_DATA, received, setReceived, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
-    screen === "speedline" && h(SpeedlineScreen, { master: ACTIVE_MASTER_DATA, session, setSession, onHome: goHome }),
-    screen === "speedlineoutput" && h(SpeedlineOutputScreen, { master: ACTIVE_MASTER_DATA, session, setSession, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
-    screen === "manualvsspeedline" && h(ManualVsSpeedlineScreen, { master: ACTIVE_MASTER_DATA, manualCounts, setManualCounts, session, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
-    screen === "depletion" && h(DepletionScreen, { master: ACTIVE_MASTER_DATA, stock, setStock, received, setReceived, lastWeek, setLastWeek, session, onCloseCount: closeCount, onHome: goHome, onNavigate: setScreen, archivedCounts, selectedCount, setSelectedCount, setManualCounts }),
-    screen === "organization" && h(OrganizationScreen, { master: ACTIVE_MASTER_DATA, onHome: goHome }),
+    screen === "home" && h(Home, { onNavigate: navTo, onClearAll: clearAll }),
+    screen === "products" && h(ProductsScreen, { key: masterVersion, status: masterStatus, onSaved: loadMaster, onHome: goHome }),
+    screen === "stock" && h(StockScreen, { master: activeMaster, stock, setStock, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
+    screen === "received" && h(ReceivedScreen, { master: activeMaster, received, setReceived, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
+    screen === "speedline" && h(SpeedlineScreen, { master: activeMaster, session, setSession, onHome: goHome }),
+    screen === "speedlineoutput" && h(SpeedlineOutputScreen, { master: activeMaster, session, setSession, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
+    screen === "manualvsspeedline" && h(ManualVsSpeedlineScreen, { master: activeMaster, manualCounts, setManualCounts, session, onHome: goHome, archivedCounts, selectedCount, setSelectedCount }),
+    screen === "depletion" && h(DepletionScreen, { master: activeMaster, stock, setStock, received, setReceived, lastWeek, setLastWeek, session, onCloseCount: closeCount, onHome: goHome, onNavigate: setScreen, archivedCounts, selectedCount, setSelectedCount, setManualCounts }),
+    screen === "organization" && h(OrganizationScreen, { master: activeMaster, onHome: goHome }),
     screen === "closeout" && h(CloseoutScreen, { onCloseCount: closeCount, onHome: goHome, archivedCounts, session }),
     screen === "analysis" && h(AnalysisScreen, { onNavigate: setScreen, onHome: goHome }),
-    screen === "salesbyplu" && h(SalesByPLUScreen, { master: ACTIVE_MASTER_DATA, session, setSession, onHome: goHome }),
+    screen === "salesbyplu" && h(SalesByPLUScreen, { master: activeMaster, session, setSession, onHome: goHome }),
     screen === "counthistory" && h(CountHistoryScreen, { archivedCounts, onHome: goHome, onRefresh: refreshArchives })
   );
 }

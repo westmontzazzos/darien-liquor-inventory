@@ -1383,7 +1383,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.37";
+const APP_VERSION = "v12.40";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -2019,7 +2019,18 @@ function kmBuildSources(itemRows, modRows, name) {
   for (const [type, rows] of Object.entries(gi.byType)) { const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
   for (const [type, rows] of Object.entries(gm.byType)) { if (sources[type]) continue; const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
   flags.push(...rm.flags);
-  return { sources, flags, audit, unusedItems: gi.unused, unusedMods: gm.unused };
+  // Row-by-row view of every bucket / High Noon / Vodkade / Non-Alcoholic modifier row: what Kitchen Magic sent and what it was counted as.
+  const detail = [], dagg = new Map();
+  for (const [type, rows] of Object.entries(gm.byType)) {
+    const map = PLU_MAPS[KM_MOD_MAPS[type === "bucket" ? "bucket_bottles" : type]] || {};
+    for (const r of rows) {
+      const k = type + "|" + r.modifier_plu + "|" + r.modifier_name;
+      const cur = dagg.get(k) || { type, plu: r.modifier_plu, name: r.modifier_name, qty: 0 };
+      cur.qty += Number(r.item_quantity) || 0; dagg.set(k, cur);
+    }
+    for (const r of dagg.values()) if (r.type === type && !r.done) { r.done = true; const to = map[r.plu]; detail.push((KM_CATEGORY_LABEL[type] || type) + ": PLU " + r.plu + " " + r.name + " x" + r.qty + (to ? " -> counted as " + to : " -> NOT COUNTED (PLU not in the app's list)")); }
+  }
+  return { sources, flags, audit, detail, unusedItems: gi.unused, unusedMods: gm.unused };
 }
 // Groups sorted YYYY-MM-DD days into unbroken runs: ["a","b"] -> [[a,b]], with a gap -> two runs.
 function kmRuns(days) {
@@ -2107,7 +2118,7 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
       });
       const unmappedPlus = result.flags.filter(f => /^Unmapped /.test(f)).length;
       if (unmappedPlus) lines.push("✗ " + unmappedPlus + " items have a PLU the app doesn't know yet (listed in the warnings)");
-      setKmMsg({ bad: missing.length > 0 || lines.some(l => l.startsWith("✗")), text, lines });
+      setKmMsg({ bad: missing.length > 0 || lines.some(l => l.startsWith("✗")), text, lines, detail: built.detail, unmapped: result.flags.filter(f => /^Unmapped |^Kitchen Magic row/.test(f)) });
     } catch (e) {
       if (e.km && e.km.code === "app_unauthorized") { try { localStorage.removeItem("km_access"); } catch (x) {} }
       setKmMsg({ bad: true, text: e.message || "Kitchen Magic pull failed." });
@@ -2276,7 +2287,9 @@ function SpeedlineScreen({ master, session, setSession, onHome }) {
             h("option", { value: "" }, "Choose…"), kmStores.map(x => h("option", { key: x.code, value: x.code }, x.name + " (" + x.code + ")"))))
       ),
       kmMsg && h("div", { className: "detect", style: { marginTop: 10, color: kmMsg.bad ? "#C8102E" : "#1B6B3A" } }, kmMsg.text,
-        kmMsg.lines && kmMsg.lines.map((l, i) => h("div", { key: i, style: { marginTop: 4, color: l.startsWith("✗") ? "#C8102E" : "#1B6B3A" } }, l))),
+        kmMsg.lines && kmMsg.lines.map((l, i) => h("div", { key: i, style: { marginTop: 4, color: l.startsWith("✗") ? "#C8102E" : "#1B6B3A" } }, l)),
+        kmMsg.unmapped && kmMsg.unmapped.length > 0 && h("div", { style: { marginTop: 8, color: "#C8102E", fontSize: 13 } }, h("b", null, "Not counted:"), kmMsg.unmapped.slice(0, 20).map((l, i) => h("div", { key: "u" + i }, l))),
+        kmMsg.detail && kmMsg.detail.length > 0 && h("div", { style: { marginTop: 8, color: "#333", fontSize: 13 } }, h("b", null, "Buckets / High Noon rows from Kitchen Magic:"), kmMsg.detail.slice(0, 60).map((l, i) => h("div", { key: "d" + i, style: { color: /NOT COUNTED/.test(l) ? "#C8102E" : "#1B6B3A" } }, l)))),
       h("div", { className: "btnrow" },
         h("button", { className: "B B-red", onClick: runKmPull, disabled: !!kmBusy }, kmBusy || "Pull from Kitchen Magic"),
         session.length > 0 && h("button", { className: "B B-outline", disabled: !!kmBusy, onClick: () => { if (window.confirm("Clear all loaded sales data? Stock counts, Received and saved counts are not touched.")) { clearSession(); setKmMsg(null); } } }, "Clear Sales Data")
@@ -2408,7 +2421,7 @@ function SpeedlineOutputScreen({ master, session, setSession, onHome, archivedCo
   const rows = archived
     ? sorted.map(p => ({ name: p.name, category: p.category, sales: (archived.pos_sales || {})[p.name] || 0 }))
     : sorted.map(p => ({ name: p.name, category: p.category, sales: salesTotals[p.name] || 0 }));
-  const unrecognized = archived ? [] : Object.entries(salesTotals).filter(([name]) => !masterNames.has(name));
+  const unrecognized = archived ? [] : kmUnrecognizedSales(salesTotals, masterNames);
   const missingPLU = archived ? [] : getProductsMissingPLU(master).sort((a, b) => orderGuideRank(a.name) - orderGuideRank(b.name));
   const lastParsedAt = session.length > 0 ? session[session.length - 1].addedAt : null;
 
@@ -2622,6 +2635,8 @@ function ManualVsSpeedlineScreen({ master, manualCounts, setManualCounts, sessio
 }
 
 /* ───────────────────────── DEPLETION REPORT SCREEN ───────────────────────── */
+// Anything sold that is not in Master is discontinued or untracked on purpose (Ely's rule), so it is not listed.
+function kmUnrecognizedSales(totals, masterNames) { return []; }
 function DepletionScreen({ master, stock, setStock, received, setReceived, lastWeek, setLastWeek, session, onCloseCount, onHome, onNavigate, archivedCounts, selectedCount, setSelectedCount, setManualCounts }) {
   const countNumber = archivedCounts.length + 1;
   const [importMsg, setImportMsg] = useState("");
@@ -2701,7 +2716,7 @@ function DepletionScreen({ master, stock, setStock, received, setReceived, lastW
   }) : null;
   const rows = archived ? archivedRows : liveRows;
 
-  const unrecognized = archived ? [] : Object.entries(salesTotals).filter(([name]) => !masterNames.has(name));
+  const unrecognized = archived ? [] : kmUnrecognizedSales(salesTotals, masterNames);
 
   // The report exactly as it appears on screen (Product / Depletion / POS Sales / Variance),
   // one page-run per Liquor / Beer / Wine, with the sub-groups as shaded heading rows.

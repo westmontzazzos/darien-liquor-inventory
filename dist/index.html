@@ -1383,7 +1383,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.36";
+const APP_VERSION = "v12.37";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1893,6 +1893,38 @@ function kmRowsToText(type, rows) {
   return { text: out.join("\n"), flags, received, read };
 }
 
+// Modifier rows: do not trust Kitchen Magic's category label or field names alone.
+// Accepts modifier_plu/plu, modifier_name/name and item_quantity/times/quantity, and routes a row by its
+// PLU (or its exact name) when the category label is not one we know. Every rescue is listed in the warnings.
+const KM_MOD_MAPS = { bucket_bottles: "bucket", highnoon: "highnoon", vodkade: "vodkade", nonalcoholic_modifier: "nonalcoholic" };
+function kmResolveMods(rows) {
+  const out = [], flags = [];
+  const first = v => { for (const x of v) if (x != null && x !== "") return x; return null; };
+  const inMap = (t, plu) => !!(PLU_MAPS[KM_MOD_MAPS[t]] || {})[plu];
+  for (const r of rows) {
+    const plu = kmClean(first([r.modifier_plu, r.plu]));
+    const name = kmClean(first([r.modifier_name, r.name]));
+    const qty = first([r.item_quantity, r.times, r.quantity]);
+    const catType = KM_MOD_CATEGORIES[kmClean(r.category).toLowerCase()];
+    let type = catType;
+    if (!type || !inMap(type, plu)) {
+      const hit = Object.keys(KM_MOD_MAPS).find(t => inMap(t, plu));
+      if (hit) {
+        if (hit !== type && !(type === "bucket" && hit === "bucket_bottles")) flags.push("Kitchen Magic row routed by PLU " + plu + " (" + name + ") to " + (KM_CATEGORY_LABEL[hit] || hit) + " (its category said '" + (kmClean(r.category) || "nothing") + "')");
+        type = hit;
+      }
+    }
+    let outPlu = plu;
+    if (type && !inMap(type, plu) && name) {
+      const map = PLU_MAPS[KM_MOD_MAPS[type === "bucket" ? "bucket_bottles" : type]] || {};
+      const key = Object.keys(map).find(k => String(map[k]).toLowerCase() === name.toLowerCase());
+      if (key) { flags.push("Kitchen Magic row matched by name, not PLU: '" + name + "' PLU " + plu + " read as " + key); outPlu = key; }
+    }
+    if (!type) { out.push(r); continue; }
+    out.push({ category: Object.keys(KM_MOD_CATEGORIES).find(k => KM_MOD_CATEGORIES[k] === type), modifier_plu: outPlu, modifier_name: name, item_quantity: qty, action: r.action });
+  }
+  return { rows: out, flags };
+}
 // Groups one Kitchen Magic answer into report types by category name.
 function kmGroupRows(rows, catMap) {
   const byType = {}, unused = {};
@@ -1981,10 +2013,12 @@ async function kmFetchRange(store, from, to, token, onStep) {
 // Turns the rows of all runs together into Speedline-layout sources (sizes and PLUs add up across runs).
 function kmBuildSources(itemRows, modRows, name) {
   const gi = kmGroupRows(itemRows, KM_ITEM_CATEGORIES);
-  const gm = kmGroupRows(modRows, KM_MOD_CATEGORIES);
+  const rm = kmResolveMods(modRows);
+  const gm = kmGroupRows(rm.rows, KM_MOD_CATEGORIES);
   const sources = {}, flags = [], audit = [];
   for (const [type, rows] of Object.entries(gi.byType)) { const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
   for (const [type, rows] of Object.entries(gm.byType)) { if (sources[type]) continue; const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
+  flags.push(...rm.flags);
   return { sources, flags, audit, unusedItems: gi.unused, unusedMods: gm.unused };
 }
 // Groups sorted YYYY-MM-DD days into unbroken runs: ["a","b"] -> [[a,b]], with a gap -> two runs.

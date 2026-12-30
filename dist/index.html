@@ -1383,7 +1383,7 @@ function sumStockForProduct(stock, name) {
 
 /* ───────────────────────── NAV ───────────────────────── */
 /* ───────────────────────── HOME (tile menu) ───────────────────────── */
-const APP_VERSION = "v12.40";
+const APP_VERSION = "v12.41";
 
 function OrganizationScreen({ master, onHome }) {
   const rows = master.map(p => ({ name: p.name, currentLocation: p.locations.join(", ") }));
@@ -1893,6 +1893,35 @@ function kmRowsToText(type, rows) {
   return { text: out.join("\n"), flags, received, read };
 }
 
+// Item rows: Kitchen Magic's category can differ from the old Speedline category (Berg Rootbeer under "Beverages",
+// Red Bull under "Red Bull"). A row whose category is not one we use is routed by its PLU when the PLU is in the beer,
+// non-alcoholic or carryout list. High Noon flavors sold as sizes of the generic High Noon item are turned into flavor
+// rows, but only when the modifier report did not already give the flavors (never counted twice). Every rescue is listed.
+function kmRouteItems(rows, flavorsFromMods) {
+  const flags = [], out = [], extraMods = [], routed = {};
+  const catOf = r => KM_ITEM_CATEGORIES[kmClean(r.category).toLowerCase()];
+  const hn = PLU_MAPS.highnoon;
+  for (const r0 of rows) {
+    let r = r0;
+    const plu = kmClean(r.plu), name = kmClean(r.name), size = kmClean(r.size_name);
+    if (!flavorsFromMods && /^high noon$/i.test(name) && size) {
+      const key = Object.keys(hn).find(k => hn[k].toLowerCase().endsWith(size.toLowerCase()));
+      if (key) { extraMods.push({ category: "High Noon", modifier_plu: key, modifier_name: hn[key], action: 0, item_quantity: r.quantity }); routed["High Noon size '" + size + "' -> " + hn[key]] = (routed["High Noon size '" + size + "' -> " + hn[key]] || 0) + (Number(r.quantity) || 0); continue; }
+    }
+    if (!catOf(r) && plu) {
+      const t = ["beer", "nonalcoholic", "carryout"].find(m => PLU_MAPS[m][plu]);
+      if (t) {
+        const ck = Object.keys(KM_ITEM_CATEGORIES).find(k => KM_ITEM_CATEGORIES[k] === t);
+        const lab = "category '" + (kmClean(r.category) || "none") + "' -> " + (KM_CATEGORY_LABEL[t] || t);
+        routed[lab] = (routed[lab] || 0) + 1;
+        r = Object.assign({}, r, { category: ck });
+      }
+    }
+    out.push(r);
+  }
+  for (const [k, n] of Object.entries(routed)) flags.push("Kitchen Magic rows routed by PLU: " + k + " (" + n + ")");
+  return { rows: out, flags, extraMods };
+}
 // Modifier rows: do not trust Kitchen Magic's category label or field names alone.
 // Accepts modifier_plu/plu, modifier_name/name and item_quantity/times/quantity, and routes a row by its
 // PLU (or its exact name) when the category label is not one we know. Every rescue is listed in the warnings.
@@ -2012,13 +2041,16 @@ async function kmFetchRange(store, from, to, token, onStep) {
 }
 // Turns the rows of all runs together into Speedline-layout sources (sizes and PLUs add up across runs).
 function kmBuildSources(itemRows, modRows, name) {
-  const gi = kmGroupRows(itemRows, KM_ITEM_CATEGORIES);
-  const rm = kmResolveMods(modRows);
+  const rm0 = kmResolveMods(modRows);
+  const flavorsFromMods = rm0.rows.some(r => KM_MOD_CATEGORIES[kmClean(r.category).toLowerCase()] === "highnoon" && PLU_MAPS.highnoon[kmClean(r.modifier_plu)]);
+  const ri = kmRouteItems(itemRows, flavorsFromMods);
+  const rm = ri.extraMods.length ? kmResolveMods(modRows.concat(ri.extraMods)) : rm0;
+  const gi = kmGroupRows(ri.rows, KM_ITEM_CATEGORIES);
   const gm = kmGroupRows(rm.rows, KM_MOD_CATEGORIES);
   const sources = {}, flags = [], audit = [];
   for (const [type, rows] of Object.entries(gi.byType)) { const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
   for (const [type, rows] of Object.entries(gm.byType)) { if (sources[type]) continue; const c = kmRowsToText(type, rows); sources[type] = { text: c.text, name }; flags.push(...c.flags); audit.push({ type, received: c.received, read: c.read }); }
-  flags.push(...rm.flags);
+  flags.push(...rm.flags, ...ri.flags);
   // Row-by-row view of every bucket / High Noon / Vodkade / Non-Alcoholic modifier row: what Kitchen Magic sent and what it was counted as.
   const detail = [], dagg = new Map();
   for (const [type, rows] of Object.entries(gm.byType)) {
@@ -2030,6 +2062,7 @@ function kmBuildSources(itemRows, modRows, name) {
     }
     for (const r of dagg.values()) if (r.type === type && !r.done) { r.done = true; const to = map[r.plu]; detail.push((KM_CATEGORY_LABEL[type] || type) + ": PLU " + r.plu + " " + r.name + " x" + r.qty + (to ? " -> counted as " + to : " -> NOT COUNTED (PLU not in the app's list)")); }
   }
+  for (const r of itemRows) if (/high noon/i.test(kmClean(r.name))) detail.push("High Noon item row: PLU " + kmClean(r.plu) + " '" + kmClean(r.name) + "' size '" + kmClean(r.size_name) + "' x" + r.quantity + " (category " + (kmClean(r.category) || "none") + ")");
   return { sources, flags, audit, detail, unusedItems: gi.unused, unusedMods: gm.unused };
 }
 // Groups sorted YYYY-MM-DD days into unbroken runs: ["a","b"] -> [[a,b]], with a gap -> two runs.
